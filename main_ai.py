@@ -122,8 +122,9 @@ class AIMapTrackerApp:
         self.root.destroy()
 
     def preprocess_image(self, img_bgr):
-        h, w = img_bgr.shape[:2]
-        max_side = max(h, w)
+        orig_h, orig_w = img_bgr.shape[:2]
+        h, w = orig_h, orig_w
+        max_side = max(orig_h, orig_w)
         if max_side > self.max_infer_side:
             scale = self.max_infer_side / float(max_side)
             new_w = max(8, int(w * scale))
@@ -139,9 +140,13 @@ class AIMapTrackerApp:
             new_w = max(8, w)
             new_h -= new_h % 8
             new_w -= new_w % 8
-        img_gray = cv2.resize(img_gray, (new_w, new_h))
+        if new_w != w or new_h != h:
+            img_gray = cv2.resize(img_gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
         tensor = K.image_to_tensor(img_gray, False).float() / 255.0
-        return tensor.to(self.device)
+        scale_x = new_w / float(orig_w)
+        scale_y = new_h / float(orig_h)
+        return tensor.to(self.device), scale_x, scale_y
 
     def _get_search_bounds(self):
         if self.state == "GLOBAL_SCAN":
@@ -226,8 +231,8 @@ class AIMapTrackerApp:
             "y1": y1,
             "x2": x2,
             "y2": y2,
-            "minimap_bgr": minimap_bgr.copy(),
-            "local_logic_map": self.logic_map_bgr[y1:y2, x1:x2].copy(),
+            "minimap_bgr": minimap_bgr,
+            "local_logic_map": self.logic_map_bgr[y1:y2, x1:x2],
         }
 
         try:
@@ -274,8 +279,8 @@ class AIMapTrackerApp:
                 minimap_bgr = task["minimap_bgr"]
 
                 if local_logic_map.shape[0] >= 16 and local_logic_map.shape[1] >= 16:
-                    tensor_mini = self.preprocess_image(minimap_bgr)
-                    tensor_big_local = self.preprocess_image(local_logic_map)
+                    tensor_mini, mini_scale_x, mini_scale_y = self.preprocess_image(minimap_bgr)
+                    tensor_big_local, local_scale_x, local_scale_y = self.preprocess_image(local_logic_map)
                     input_dict = {"image0": tensor_mini, "image1": tensor_big_local}
 
                     with torch.no_grad():
@@ -293,10 +298,12 @@ class AIMapTrackerApp:
                         M, _ = cv2.findHomography(mkpts0, mkpts1, cv2.RANSAC, config.AI_RANSAC_THRESHOLD)
                         if M is not None:
                             h, w = minimap_bgr.shape[:2]
-                            center_pt = np.float32([[[w / 2, h / 2]]])
+                            center_pt = np.float32([[[w * mini_scale_x / 2.0, h * mini_scale_y / 2.0]]])
                             dst_center_local = cv2.perspectiveTransform(center_pt, M)
-                            center_x = int(dst_center_local[0][0][0] + task["x1"])
-                            center_y = int(dst_center_local[0][0][1] + task["y1"])
+                            local_x = dst_center_local[0][0][0] / max(local_scale_x, 1e-6)
+                            local_y = dst_center_local[0][0][1] / max(local_scale_y, 1e-6)
+                            center_x = int(local_x + task["x1"])
+                            center_y = int(local_y + task["y1"])
 
                             if 0 <= center_x < self.map_width and 0 <= center_y < self.map_height:
                                 result["found"] = True
@@ -304,10 +311,6 @@ class AIMapTrackerApp:
                                 result["center_y"] = center_y
             except Exception as err:
                 result["error"] = str(err)
-            finally:
-                if self.device.type == "cuda":
-                    torch.cuda.synchronize()
-                    torch.cuda.empty_cache()
 
             self._push_latest_result(result)
 
