@@ -25,3 +25,22 @@
 git clone [https://github.com/你的用户名/你的项目名.git](https://github.com/你的用户名/你的项目名.git)
 cd 你的项目名
 pip install -r requirements.txt #安装基础依赖
+```
+
+## 🚀 新增：启动器（推荐）
+
+现在可以直接使用启动器：
+
+```bash
+python launcher.py
+```
+
+启动后流程：
+
+1. 选择计算设备：`CPU` 或 `GPU (CUDA)`。
+2. 选择小地图坐标来源：
+   - `自动截图选区`：全屏截图后鼠标拖框选小地图区域，`Enter` 确认。
+   - `使用上一次坐标`：复用上次保存的区域。
+3. 启动 AI LoFTR 跟踪器。
+
+坐标会保存到 `launcher_state.json`（已加入 `.gitignore`）。

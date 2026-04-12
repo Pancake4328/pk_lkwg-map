@@ -13,7 +13,7 @@ ssl._create_default_https_context = ssl._create_unverified_context
 
 
 class AIMapTrackerApp:
-    def __init__(self, root):
+    def __init__(self, root, device_preference="auto"):
         self.root = root
         self.root.title("AI 智能雷达跟点 (双图分离)")
 
@@ -23,7 +23,20 @@ class AIMapTrackerApp:
 
         # --- 1. 加载 AI 模型 ---
         print("正在加载 LoFTR AI 模型...")
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        valid_preferences = {"auto", "cpu", "cuda"}
+        if device_preference not in valid_preferences:
+            raise ValueError(f"无效的 device_preference: {device_preference}")
+
+        if device_preference == "auto":
+            selected_device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif device_preference == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("选择了 GPU 模式，但当前环境未检测到可用 CUDA 设备。")
+            selected_device = "cuda"
+        else:
+            selected_device = "cpu"
+
+        self.device = torch.device(selected_device)
         print(f"当前计算设备: {self.device}")
         self.matcher = LoFTR(pretrained='outdoor').to(self.device)
         self.matcher.eval()
