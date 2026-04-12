@@ -75,7 +75,11 @@ class ProcessResourceMonitor:
             if getattr(proc, "pid", None) != self.pid:
                 continue
 
-            value = int(getattr(proc, "usedGpuMemory", 0))
+            raw_value = getattr(proc, "usedGpuMemory", 0)
+            if raw_value is None:
+                continue
+
+            value = int(raw_value)
             if value <= 0 or value == INVALID_USED_GPU_MEMORY:
                 continue
             used_bytes += value
