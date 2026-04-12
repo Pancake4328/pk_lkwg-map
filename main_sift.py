@@ -4,8 +4,10 @@ import mss
 import tkinter as tk
 from PIL import Image, ImageTk
 import time
+import math
 import config  # <--- 导入同目录下的配置文件
 from runtime_metrics import ProcessResourceMonitor
+from minimap_heading import detect_minimap_arrow_heading
 
 
 class SiftMapTrackerApp:
@@ -21,6 +23,7 @@ class SiftMapTrackerApp:
         # --- 2. 状态记忆初始化 (惯性导航兜底) ---
         self.last_x = None
         self.last_y = None
+        self.last_heading = -math.pi / 2
         self.lost_frames = 0
         # --- 使用配置文件中的最大丢失帧数 ---
         self.MAX_LOST_FRAMES = config.MAX_LOST_FRAMES
@@ -97,6 +100,14 @@ class SiftMapTrackerApp:
         self.metrics_monitor.close()
         self.root.destroy()
 
+    def draw_heading_arrow(self, img, x, y, heading, fill_color, outline_color):
+        dx = math.cos(heading)
+        dy = math.sin(heading)
+        start = (int(x - dx * 10), int(y - dy * 10))
+        end = (int(x + dx * 18), int(y + dy * 18))
+        cv2.arrowedLine(img, start, end, outline_color, 6, tipLength=0.45)
+        cv2.arrowedLine(img, start, end, fill_color, 3, tipLength=0.45)
+
     def update_tracker(self):
         # 1. 截屏
         screenshot = self.sct.grab(self.minimap_region)
@@ -111,6 +122,7 @@ class SiftMapTrackerApp:
 
         found = False
         center_x, center_y = None, None
+        heading = None
         is_inertial = False  # 标记是否处于惯性导航状态
 
         if des_mini is not None and len(kp_mini) >= 2:
@@ -141,6 +153,25 @@ class SiftMapTrackerApp:
                     temp_x = int(dst_center[0][0][0])
                     temp_y = int(dst_center[0][0][1])
 
+                    local_heading = detect_minimap_arrow_heading(minimap_bgr)
+                    if local_heading is not None:
+                        local_center_pt = np.float32([[[w / 2, h / 2]]])
+                        arrow_len = max(10.0, min(w, h) * 0.28)
+                        local_forward_pt = np.float32(
+                            [
+                                [[
+                                    w / 2 + arrow_len * math.cos(local_heading),
+                                    h / 2 + arrow_len * math.sin(local_heading),
+                                ]]
+                            ]
+                        )
+                        world_center = cv2.perspectiveTransform(local_center_pt, M)
+                        world_forward = cv2.perspectiveTransform(local_forward_pt, M)
+                        vx = world_forward[0][0][0] - world_center[0][0][0]
+                        vy = world_forward[0][0][1] - world_center[0][0][1]
+                        if vx * vx + vy * vy > 4:
+                            heading = math.atan2(vy, vx)
+
                     if 0 <= temp_x < self.map_width and 0 <= temp_y < self.map_height:
                         found = True
                         center_x = temp_x
@@ -148,6 +179,8 @@ class SiftMapTrackerApp:
 
                         self.last_x = center_x
                         self.last_y = center_y
+                        if heading is not None:
+                            self.last_heading = heading
                         self.lost_frames = 0
 
         # --- 惯性兜底 ---
@@ -178,13 +211,13 @@ class SiftMapTrackerApp:
             local_y = center_y - y1
 
             if not is_inertial:
-                # 画玩家红点 (精确锁定)
-                cv2.circle(display_crop, (local_x, local_y), radius=10, color=(0, 0, 255), thickness=-1)
-                cv2.circle(display_crop, (local_x, local_y), radius=12, color=(255, 255, 255), thickness=2)
+                self.draw_heading_arrow(
+                    display_crop, local_x, local_y, self.last_heading, fill_color=(0, 0, 255), outline_color=(255, 255, 255)
+                )
             else:
-                # 画黄点推测 (惯性)
-                cv2.circle(display_crop, (local_x, local_y), radius=10, color=(0, 255, 255), thickness=-1)
-                cv2.circle(display_crop, (local_x, local_y), radius=12, color=(0, 150, 150), thickness=2)
+                self.draw_heading_arrow(
+                    display_crop, local_x, local_y, self.last_heading, fill_color=(0, 255, 255), outline_color=(0, 150, 150)
+                )
 
         else:
             # --- 使用配置文件生成未找到时的黑色背景板 ---

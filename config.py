@@ -45,3 +45,11 @@ AI_MAX_LOST_FRAMES = 3                # AI 模式下局部跟踪最多容忍丢�
 AI_SCAN_SIZE = 1600                   # 全局搜索时的区块大小
 AI_SCAN_STEP = 1400                   # 全局搜索的步长
 AI_TRACK_RADIUS = 500                 # 局部追踪时，向外扩展的半径 (400即截取800x800)
+
+# ==========================================
+# 小地图箭头方向识别配置 (minimap_heading.py)
+# ==========================================
+MINIMAP_ARROW_TEMPLATE_DIR = "arrow_templates"  # 在该目录下放箭头模板图 (png/jpg/jpeg/bmp)
+MINIMAP_ARROW_ROI_RATIO = 0.33                  # 中心ROI占小地图边长比例
+MINIMAP_ARROW_MATCH_STEP_DEG = 10               # 模板旋转步长 (角度)
+MINIMAP_ARROW_MATCH_THRESHOLD = 0.35            # 模板匹配最低分数阈值 (TM_CCOEFF_NORMED)

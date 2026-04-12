@@ -2,6 +2,7 @@ import queue
 import ssl
 import threading
 import time
+import math
 
 import cv2
 import kornia as K
@@ -13,13 +14,14 @@ from PIL import Image, ImageTk
 from kornia.feature import LoFTR
 
 import config
+from minimap_heading import detect_minimap_arrow_heading
 from runtime_metrics import ProcessResourceMonitor
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
 
 class AIMapTrackerApp:
-    def __init__(self, root, device_preference="auto"):
+    def __init__(self, root, device_preference="auto", priority_regions=None):
         self.root = root
         self.root.title("AI 智能雷达跟点 (双图分离)")
         self.root.attributes("-topmost", True)
@@ -65,9 +67,11 @@ class AIMapTrackerApp:
         self.state = "GLOBAL_SCAN"
         self.last_x = self.map_width // 2
         self.last_y = self.map_height // 2
+        self.last_heading = -math.pi / 2
 
         self.scan_size = config.AI_SCAN_SIZE
         self.scan_step = config.AI_SCAN_STEP
+        self.priority_regions = self._normalize_priority_regions(priority_regions)
         self.global_tiles = []
         self.global_scan_idx = 0
         self._build_global_tiles(center_x=self.last_x, center_y=self.last_y)
@@ -164,6 +168,33 @@ class AIMapTrackerApp:
         y2 = min(self.map_height, self.last_y + self.search_radius)
         return x1, y1, x2, y2
 
+    def _normalize_priority_regions(self, regions):
+        if not regions:
+            return []
+        normalized = []
+        for r in regions:
+            if not isinstance(r, dict):
+                continue
+            try:
+                left = int(r["left"])
+                top = int(r["top"])
+                width = int(r["width"])
+                height = int(r["height"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if width <= 0 or height <= 0:
+                continue
+            right = min(self.map_width, left + width)
+            bottom = min(self.map_height, top + height)
+            left = max(0, left)
+            top = max(0, top)
+            width = right - left
+            height = bottom - top
+            if width <= 0 or height <= 0:
+                continue
+            normalized.append({"left": left, "top": top, "width": width, "height": height})
+        return normalized
+
     def _advance_scan(self):
         if not self.global_tiles:
             return
@@ -171,8 +202,43 @@ class AIMapTrackerApp:
 
     def _build_global_tiles(self, center_x, center_y):
         tiles = []
+        seen = set()
+        priority_set = set()
         max_x_start = max(0, self.map_width - self.scan_size)
         max_y_start = max(0, self.map_height - self.scan_size)
+
+        priority_pad = max(self.scan_step // 2, self.scan_size // 6)
+        priority_step = max(1, self.scan_step // 2)
+
+        def clamp_tile_start(x, y):
+            clamped_x = max(0, min(max_x_start, int(x)))
+            clamped_y = max(0, min(max_y_start, int(y)))
+            return clamped_x, clamped_y
+
+        def add_tile(x, y, is_priority=False):
+            key = clamp_tile_start(x, y)
+            if key not in seen:
+                seen.add(key)
+                tiles.append(key)
+            if is_priority:
+                priority_set.add(key)
+
+        for region in self.priority_regions:
+            ex1 = max(0, region["left"] - priority_pad)
+            ey1 = max(0, region["top"] - priority_pad)
+            ex2 = min(self.map_width, region["left"] + region["width"] + priority_pad)
+            ey2 = min(self.map_height, region["top"] + region["height"] + priority_pad)
+
+            cx_positions = list(range(ex1, ex2 + 1, priority_step))
+            cy_positions = list(range(ey1, ey2 + 1, priority_step))
+            if not cx_positions or cx_positions[-1] != ex2:
+                cx_positions.append(ex2)
+            if not cy_positions or cy_positions[-1] != ey2:
+                cy_positions.append(ey2)
+
+            for cy in cy_positions:
+                for cx in cx_positions:
+                    add_tile(cx - self.scan_size // 2, cy - self.scan_size // 2, is_priority=True)
 
         x_positions = list(range(0, max_x_start + 1, self.scan_step))
         y_positions = list(range(0, max_y_start + 1, self.scan_step))
@@ -184,21 +250,14 @@ class AIMapTrackerApp:
 
         for y in y_positions:
             for x in x_positions:
-                tiles.append((x, y))
+                add_tile(x, y, is_priority=False)
 
         if not tiles:
             tiles = [(0, 0)]
 
-        def tile_dist(tile):
-            tx, ty = tile
-            cx = tx + min(self.scan_size, self.map_width) / 2.0
-            cy = ty + min(self.scan_size, self.map_height) / 2.0
-            dx = cx - center_x
-            dy = cy - center_y
-            return dx * dx + dy * dy
-
-        tiles.sort(key=tile_dist)
-        self.global_tiles = tiles
+        priority_tiles = [tile for tile in tiles if tile in priority_set]
+        normal_tiles = [tile for tile in tiles if tile not in priority_set]
+        self.global_tiles = priority_tiles + normal_tiles
         self.global_scan_idx = 0
 
     def _build_global_display(self, x1, y1, x2, y2, status_text="Global Scan"):
@@ -239,9 +298,16 @@ class AIMapTrackerApp:
 
         local_cx = center_x - vx1
         local_cy = center_y - vy1
-        cv2.circle(display_crop, (local_cx, local_cy), radius=10, color=fill_color, thickness=-1)
-        cv2.circle(display_crop, (local_cx, local_cy), radius=12, color=ring_color, thickness=2)
+        self._draw_heading_arrow(display_crop, local_cx, local_cy, self.last_heading, fill_color, ring_color)
         return display_crop
+
+    def _draw_heading_arrow(self, img, x, y, heading, fill_color, outline_color):
+        dx = math.cos(heading)
+        dy = math.sin(heading)
+        start = (int(x - dx * 10), int(y - dy * 10))
+        end = (int(x + dx * 18), int(y + dy * 18))
+        cv2.arrowedLine(img, start, end, outline_color, 6, tipLength=0.45)
+        cv2.arrowedLine(img, start, end, fill_color, 3, tipLength=0.45)
 
     def _push_latest_result(self, result):
         try:
@@ -301,6 +367,7 @@ class AIMapTrackerApp:
                 "found": False,
                 "center_x": None,
                 "center_y": None,
+                "heading": None,
                 "error": None,
             }
 
@@ -335,10 +402,31 @@ class AIMapTrackerApp:
                             center_x = int(local_x + task["x1"])
                             center_y = int(local_y + task["y1"])
 
+                            heading = None
+                            local_heading = detect_minimap_arrow_heading(minimap_bgr)
+                            if local_heading is not None:
+                                local_center_pt = np.float32([[[w * mini_scale_x / 2.0, h * mini_scale_y / 2.0]]])
+                                arrow_len = max(10.0, min(w, h) * 0.28)
+                                local_forward_pt = np.float32(
+                                    [
+                                        [[
+                                            w * mini_scale_x / 2.0 + arrow_len * mini_scale_x * math.cos(local_heading),
+                                            h * mini_scale_y / 2.0 + arrow_len * mini_scale_y * math.sin(local_heading),
+                                        ]]
+                                    ]
+                                )
+                                world_center = cv2.perspectiveTransform(local_center_pt, M)
+                                world_forward = cv2.perspectiveTransform(local_forward_pt, M)
+                                vx = world_forward[0][0][0] - world_center[0][0][0]
+                                vy = world_forward[0][0][1] - world_center[0][0][1]
+                                if vx * vx + vy * vy > 4:
+                                    heading = math.atan2(vy, vx)
+
                             if 0 <= center_x < self.map_width and 0 <= center_y < self.map_height:
                                 result["found"] = True
                                 result["center_x"] = center_x
                                 result["center_y"] = center_y
+                                result["heading"] = heading
             except Exception as err:
                 result["error"] = str(err)
 
@@ -351,6 +439,8 @@ class AIMapTrackerApp:
         if result["found"]:
             self.last_x = result["center_x"]
             self.last_y = result["center_y"]
+            if result["heading"] is not None:
+                self.last_heading = result["heading"]
             self.state = "LOCAL_TRACK"
             self.lost_frames = 0
             return self._build_center_display(self.last_x, self.last_y, (0, 0, 255), (255, 255, 255))
