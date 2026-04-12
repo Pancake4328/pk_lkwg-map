@@ -1,5 +1,5 @@
 import os
-import time
+import threading
 
 import psutil
 
@@ -30,8 +30,10 @@ class ProcessResourceMonitor:
         self.sample_interval = float(sample_interval)
         self.process = psutil.Process(self.pid)
         self.process.cpu_percent(interval=None)
-        self._last_sample_time = 0.0
         self._cached_line = "CPU: -- | GPU: -- | 内存: --"
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._sampler_thread = None
 
         self._nvml_ready = False
         self._gpu_error = None
@@ -50,7 +52,18 @@ class ProcessResourceMonitor:
         except NVMLError as err:
             self._gpu_error = f"N/A (NVML 初始化失败: {err})"
 
+        self._sampler_thread = threading.Thread(
+            target=self._sampler_loop,
+            name="process-resource-monitor",
+            daemon=True,
+        )
+        self._sampler_thread.start()
+
     def close(self):
+        self._stop_event.set()
+        if self._sampler_thread and self._sampler_thread.is_alive():
+            self._sampler_thread.join(timeout=max(0.2, self.sample_interval + 0.2))
+
         if not self._nvml_ready:
             return
         try:
@@ -135,10 +148,20 @@ class ProcessResourceMonitor:
         memory_part = f"内存: {memory_percent:5.1f}% ({memory_mb:6.1f} MB)"
         return f"{cpu_part} | {gpu_part} | {memory_part}"
 
+    def _sampler_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                line = self._build_line()
+            except (psutil.Error, OSError, ValueError) as err:
+                line = f"CPU: N/A | GPU: N/A | 内存: N/A ({err})"
+
+            with self._lock:
+                self._cached_line = line
+
+            if self._stop_event.wait(self.sample_interval):
+                break
+
     def get_line(self):
-        now = time.monotonic()
-        if now - self._last_sample_time >= self.sample_interval:
-            self._cached_line = self._build_line()
-            self._last_sample_time = now
-        return self._cached_line
+        with self._lock:
+            return self._cached_line
 

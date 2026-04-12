@@ -1,13 +1,18 @@
-import cv2
-import numpy as np
-import mss
-import tkinter as tk
-from PIL import Image, ImageTk
-import torch
-import kornia as K
-from kornia.feature import LoFTR
+import queue
 import ssl
-import config  # <--- 导入同目录下的配置文件
+import threading
+import time
+
+import cv2
+import kornia as K
+import mss
+import numpy as np
+import tkinter as tk
+import torch
+from PIL import Image, ImageTk
+from kornia.feature import LoFTR
+
+import config
 from runtime_metrics import ProcessResourceMonitor
 
 ssl._create_default_https_context = ssl._create_unverified_context
@@ -17,12 +22,9 @@ class AIMapTrackerApp:
     def __init__(self, root, device_preference="auto"):
         self.root = root
         self.root.title("AI 智能雷达跟点 (双图分离)")
-
         self.root.attributes("-topmost", True)
-        # --- 使用配置文件中的悬浮窗几何设置 ---
         self.root.geometry(config.WINDOW_GEOMETRY)
 
-        # --- 1. 加载 AI 模型 ---
         print("正在加载 LoFTR AI 模型...")
         valid_preferences = {"auto", "cpu", "cuda"}
         if device_preference not in valid_preferences:
@@ -39,11 +41,10 @@ class AIMapTrackerApp:
 
         self.device = torch.device(selected_device)
         print(f"当前计算设备: {self.device}")
-        self.matcher = LoFTR(pretrained='outdoor').to(self.device)
+        self.matcher = LoFTR(pretrained="outdoor").to(self.device)
         self.matcher.eval()
         print("AI 模型加载完成！")
 
-        # --- 2. 加载【双地图】 ---
         print(f"正在加载逻辑大地图 ({config.LOGIC_MAP_PATH})...")
         self.logic_map_bgr = cv2.imread(config.LOGIC_MAP_PATH)
         if self.logic_map_bgr is None:
@@ -55,12 +56,16 @@ class AIMapTrackerApp:
         if self.display_map_bgr is None:
             raise FileNotFoundError(f"找不到显示地图: {config.DISPLAY_MAP_PATH}！")
 
-        # --- 3. 追踪状态机初始化 ---
-        self.state = "GLOBAL_SCAN"  # 初始状态为全局雷达扫描
-        self.last_x = 0
-        self.last_y = 0
+        dh, dw = self.display_map_bgr.shape[:2]
+        if dh != self.map_height or dw != self.map_width:
+            raise ValueError(
+                f"严重错误：逻辑地图({self.map_width}x{self.map_height}) 与 显示地图({dw}x{dh}) 尺寸不一致！"
+            )
 
-        # --- 使用配置文件中的雷达与追踪参数 ---
+        self.state = "GLOBAL_SCAN"
+        self.last_x = self.map_width // 2
+        self.last_y = self.map_height // 2
+
         self.scan_size = config.AI_SCAN_SIZE
         self.scan_step = config.AI_SCAN_STEP
         self.scan_x = 0
@@ -68,20 +73,18 @@ class AIMapTrackerApp:
 
         self.search_radius = config.AI_TRACK_RADIUS
         self.lost_frames = 0
+        self.max_lost_frames = config.AI_MAX_LOST_FRAMES
+        self.min_infer_interval = max(0.05, config.AI_MIN_INFER_INTERVAL_MS / 1000.0)
+        self.max_infer_side = max(128, int(config.AI_MAX_INFER_SIDE))
+        self.last_submit_time = 0.0
 
-        # 注意：AI 模式下彻底丢失几帧就切回雷达扫描。
-        # 你可以考虑在 config 里单独加一个 AI_MAX_LOST_FRAMES = 3，或者直接在这里用一个较小的数字
-        self.max_lost_frames = 3
-
-        # --- 4. 截图与 UI ---
         self.sct = mss.mss()
-        # --- 使用配置文件中的截图区域 ---
         self.minimap_region = config.MINIMAP
 
-        # --- 使用配置文件中的视野大小 (VIEW_SIZE) ---
-        self.canvas = tk.Canvas(root, width=config.VIEW_SIZE, height=config.VIEW_SIZE, bg='#2b2b2b')
+        self.canvas = tk.Canvas(root, width=config.VIEW_SIZE, height=config.VIEW_SIZE, bg="#2b2b2b")
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.image_on_canvas = None
+
         self.metrics_monitor = ProcessResourceMonitor()
         self.metrics_var = tk.StringVar(value=self.metrics_monitor.get_line())
         self.metrics_label = tk.Label(
@@ -95,165 +98,317 @@ class AIMapTrackerApp:
             font=("Consolas", 9),
         )
         self.metrics_label.pack(fill=tk.X, side=tk.BOTTOM)
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
+        self.stop_event = threading.Event()
+        self.request_queue = queue.Queue(maxsize=1)
+        self.result_queue = queue.Queue(maxsize=1)
+        self.pending_request = None
+        self.request_counter = 0
+        self.worker_thread = threading.Thread(target=self._inference_loop, daemon=True, name="loftr-worker")
+        self.worker_thread.start()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.update_tracker()
 
     def on_close(self):
+        self.stop_event.set()
+        try:
+            self.request_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=2.0)
         self.metrics_monitor.close()
         self.root.destroy()
 
     def preprocess_image(self, img_bgr):
+        h, w = img_bgr.shape[:2]
+        max_side = max(h, w)
+        if max_side > self.max_infer_side:
+            scale = self.max_infer_side / float(max_side)
+            new_w = max(8, int(w * scale))
+            new_h = max(8, int(h * scale))
+            img_bgr = cv2.resize(img_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
         img_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
         h, w = img_gray.shape
         new_h = h - (h % 8)
         new_w = w - (w % 8)
+        if new_h <= 0 or new_w <= 0:
+            new_h = max(8, h)
+            new_w = max(8, w)
+            new_h -= new_h % 8
+            new_w -= new_w % 8
         img_gray = cv2.resize(img_gray, (new_w, new_h))
         tensor = K.image_to_tensor(img_gray, False).float() / 255.0
         return tensor.to(self.device)
 
-    def update_tracker(self):
-        # 1. 获取小地图
-        screenshot = self.sct.grab(self.minimap_region)
-        minimap_bgr = np.array(screenshot)[:, :, :3]
-
-        found = False
-        display_crop = None
-        half_view = config.VIEW_SIZE // 2  # 视野的一半，用于计算裁剪范围
-
-        # ==========================================
-        # 状态机：确定当前的搜索区域
-        # ==========================================
+    def _get_search_bounds(self):
         if self.state == "GLOBAL_SCAN":
             x1 = self.scan_x
             y1 = self.scan_y
             x2 = min(self.map_width, x1 + self.scan_size)
             y2 = min(self.map_height, y1 + self.scan_size)
+            return x1, y1, x2, y2
 
-            display_crop = self.display_map_bgr[y1:y2, x1:x2].copy()
-            display_crop = cv2.resize(display_crop, (config.VIEW_SIZE, int(config.VIEW_SIZE * (y2 - y1) / (x2 - x1))))
-            cv2.putText(display_crop, f"Global Scan: X:{x1} Y:{y1}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                        (0, 255, 255), 2)
+        x1 = max(0, self.last_x - self.search_radius)
+        y1 = max(0, self.last_y - self.search_radius)
+        x2 = min(self.map_width, self.last_x + self.search_radius)
+        y2 = min(self.map_height, self.last_y + self.search_radius)
+        return x1, y1, x2, y2
 
-        else:  # TRACKING_LOCAL
-            x1 = max(0, self.last_x - self.search_radius)
-            y1 = max(0, self.last_y - self.search_radius)
-            x2 = min(self.map_width, self.last_x + self.search_radius)
-            y2 = min(self.map_height, self.last_y + self.search_radius)
+    def _advance_scan(self):
+        self.scan_x += self.scan_step
+        if self.scan_x >= self.map_width:
+            self.scan_x = 0
+            self.scan_y += self.scan_step
+            if self.scan_y >= self.map_height:
+                self.scan_x = 0
+                self.scan_y = 0
 
-        # 2. 从【逻辑地图】上截取搜索区域，喂给 AI
-        local_logic_map = self.logic_map_bgr[y1:y2, x1:x2]
+    def _build_global_display(self, x1, y1, x2, y2, status_text="Global Scan"):
+        if x2 <= x1 or y2 <= y1:
+            display_crop = np.zeros((config.VIEW_SIZE, config.VIEW_SIZE, 3), dtype=np.uint8)
+            cv2.putText(
+                display_crop,
+                "Radar Initializing...",
+                (50, 200),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 0, 255),
+                2,
+            )
+            return display_crop
 
-        if local_logic_map.shape[0] >= 16 and local_logic_map.shape[1] >= 16:
-            tensor_mini = self.preprocess_image(minimap_bgr)
-            tensor_big_local = self.preprocess_image(local_logic_map)
+        display_crop = self.display_map_bgr[y1:y2, x1:x2].copy()
+        resized_h = int(config.VIEW_SIZE * (y2 - y1) / max(1, (x2 - x1)))
+        display_crop = cv2.resize(display_crop, (config.VIEW_SIZE, max(1, resized_h)))
+        cv2.putText(
+            display_crop,
+            f"{status_text}: X:{x1} Y:{y1}",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 255),
+            2,
+        )
+        return display_crop
 
-            input_dict = {"image0": tensor_mini, "image1": tensor_big_local}
+    def _build_center_display(self, center_x, center_y, fill_color, ring_color):
+        half_view = config.VIEW_SIZE // 2
+        vy1 = max(0, center_y - half_view)
+        vy2 = min(self.map_height, center_y + half_view)
+        vx1 = max(0, center_x - half_view)
+        vx2 = min(self.map_width, center_x + half_view)
+        display_crop = self.display_map_bgr[vy1:vy2, vx1:vx2].copy()
 
-            with torch.no_grad():
-                correspondences = self.matcher(input_dict)
+        local_cx = center_x - vx1
+        local_cy = center_y - vy1
+        cv2.circle(display_crop, (local_cx, local_cy), radius=10, color=fill_color, thickness=-1)
+        cv2.circle(display_crop, (local_cx, local_cy), radius=12, color=ring_color, thickness=2)
+        return display_crop
 
-            mkpts0 = correspondences['keypoints0'].cpu().numpy()
-            mkpts1 = correspondences['keypoints1'].cpu().numpy()
-            confidence = correspondences['confidence'].cpu().numpy()
+    def _push_latest_result(self, result):
+        try:
+            while True:
+                self.result_queue.get_nowait()
+        except queue.Empty:
+            pass
+        self.result_queue.put_nowait(result)
 
-            # --- 使用配置文件中的置信度阈值 ---
-            valid_idx = confidence > config.AI_CONFIDENCE_THRESHOLD
-            mkpts0 = mkpts0[valid_idx]
-            mkpts1 = mkpts1[valid_idx]
+    def _submit_request(self, minimap_bgr, x1, y1, x2, y2):
+        self.request_counter += 1
+        request_id = self.request_counter
 
-            # ==========================================
-            # AI 结果处理与状态切换
-            # ==========================================
-            # --- 使用配置文件中的最小匹配点数 ---
-            if len(mkpts0) >= config.AI_MIN_MATCH_COUNT:
-                # --- 使用配置文件中的 RANSAC 误差阈值 ---
-                M, mask = cv2.findHomography(mkpts0, mkpts1, cv2.RANSAC, config.AI_RANSAC_THRESHOLD)
+        payload = {
+            "id": request_id,
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "minimap_bgr": minimap_bgr.copy(),
+            "local_logic_map": self.logic_map_bgr[y1:y2, x1:x2].copy(),
+        }
 
-                if M is not None:
-                    h, w = minimap_bgr.shape[:2]
-                    center_pt = np.float32([[[w / 2, h / 2]]])
-                    dst_center_local = cv2.perspectiveTransform(center_pt, M)
+        try:
+            self.request_queue.put_nowait(payload)
+        except queue.Full:
+            return None
 
-                    center_x = int(dst_center_local[0][0][0] + x1)
-                    center_y = int(dst_center_local[0][0][1] + y1)
+        self.pending_request = {"id": request_id, "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+        return request_id
 
-                    if 0 <= center_x < self.map_width and 0 <= center_y < self.map_height:
-                        found = True
+    def _pop_latest_result(self):
+        latest = None
+        while True:
+            try:
+                latest = self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+        return latest
 
-                        self.last_x = center_x
-                        self.last_y = center_y
-                        self.state = "LOCAL_TRACK"
-                        self.lost_frames = 0
+    def _inference_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                task = self.request_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
 
-                        # 从【显示地图】截取周围的视野画出来 (使用 config.VIEW_SIZE)
-                        vy1 = max(0, center_y - half_view)
-                        vy2 = min(self.map_height, center_y + half_view)
-                        vx1 = max(0, center_x - half_view)
-                        vx2 = min(self.map_width, center_x + half_view)
+            if task is None:
+                break
 
-                        display_crop = self.display_map_bgr[vy1:vy2, vx1:vx2].copy()
+            result = {
+                "id": task["id"],
+                "x1": task["x1"],
+                "y1": task["y1"],
+                "x2": task["x2"],
+                "y2": task["y2"],
+                "found": False,
+                "center_x": None,
+                "center_y": None,
+                "error": None,
+            }
 
-                        local_cx = center_x - vx1
-                        local_cy = center_y - vy1
-                        cv2.circle(display_crop, (local_cx, local_cy), radius=10, color=(0, 0, 255), thickness=-1)
-                        cv2.circle(display_crop, (local_cx, local_cy), radius=12, color=(255, 255, 255), thickness=2)
+            try:
+                local_logic_map = task["local_logic_map"]
+                minimap_bgr = task["minimap_bgr"]
 
-        # ==========================================
-        # 丢失处理与雷达网格更新
-        # ==========================================
-        if not found:
-            if self.state == "LOCAL_TRACK":
-                self.lost_frames += 1
-                if self.lost_frames <= self.max_lost_frames:
-                    vy1 = max(0, self.last_y - half_view)
-                    vy2 = min(self.map_height, self.last_y + half_view)
-                    vx1 = max(0, self.last_x - half_view)
-                    vx2 = min(self.map_width, self.last_x + half_view)
-                    display_crop = self.display_map_bgr[vy1:vy2, vx1:vx2].copy()
+                if local_logic_map.shape[0] >= 16 and local_logic_map.shape[1] >= 16:
+                    tensor_mini = self.preprocess_image(minimap_bgr)
+                    tensor_big_local = self.preprocess_image(local_logic_map)
+                    input_dict = {"image0": tensor_mini, "image1": tensor_big_local}
 
-                    local_cx = self.last_x - vx1
-                    local_cy = self.last_y - vy1
-                    cv2.circle(display_crop, (local_cx, local_cy), radius=10, color=(0, 255, 255), thickness=-1)
-                else:
-                    print("彻底丢失目标，启动全局雷达扫描...")
-                    self.state = "GLOBAL_SCAN"
-                    self.scan_x = 0
-                    self.scan_y = 0
-                    display_crop = np.zeros((config.VIEW_SIZE, config.VIEW_SIZE, 3), dtype=np.uint8)
-                    cv2.putText(display_crop, "Radar Initializing...", (50, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                                (0, 0, 255), 2)
+                    with torch.no_grad():
+                        correspondences = self.matcher(input_dict)
 
-            elif self.state == "GLOBAL_SCAN":
-                self.scan_x += self.scan_step
-                if self.scan_x >= self.map_width:
-                    self.scan_x = 0
-                    self.scan_y += self.scan_step
-                    if self.scan_y >= self.map_height:
-                        self.scan_x = 0
-                        self.scan_y = 0
+                    mkpts0 = correspondences["keypoints0"].cpu().numpy()
+                    mkpts1 = correspondences["keypoints1"].cpu().numpy()
+                    confidence = correspondences["confidence"].cpu().numpy()
 
-        # ==========================================
-        # 统一渲染输出到 UI
-        # ==========================================
+                    valid_idx = confidence > config.AI_CONFIDENCE_THRESHOLD
+                    mkpts0 = mkpts0[valid_idx]
+                    mkpts1 = mkpts1[valid_idx]
+
+                    if len(mkpts0) >= config.AI_MIN_MATCH_COUNT:
+                        M, _ = cv2.findHomography(mkpts0, mkpts1, cv2.RANSAC, config.AI_RANSAC_THRESHOLD)
+                        if M is not None:
+                            h, w = minimap_bgr.shape[:2]
+                            center_pt = np.float32([[[w / 2, h / 2]]])
+                            dst_center_local = cv2.perspectiveTransform(center_pt, M)
+                            center_x = int(dst_center_local[0][0][0] + task["x1"])
+                            center_y = int(dst_center_local[0][0][1] + task["y1"])
+
+                            if 0 <= center_x < self.map_width and 0 <= center_y < self.map_height:
+                                result["found"] = True
+                                result["center_x"] = center_x
+                                result["center_y"] = center_y
+            except Exception as err:
+                result["error"] = str(err)
+            finally:
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+
+            self._push_latest_result(result)
+
+    def _apply_result(self, result):
+        if result["error"]:
+            print(f"[AI 推理错误] {result['error']}")
+
+        if result["found"]:
+            self.last_x = result["center_x"]
+            self.last_y = result["center_y"]
+            self.state = "LOCAL_TRACK"
+            self.lost_frames = 0
+            return self._build_center_display(self.last_x, self.last_y, (0, 0, 255), (255, 255, 255))
+
+        if self.state == "LOCAL_TRACK":
+            self.lost_frames += 1
+            if self.lost_frames <= self.max_lost_frames:
+                return self._build_center_display(self.last_x, self.last_y, (0, 255, 255), (0, 150, 150))
+
+            print("彻底丢失目标，启动全局雷达扫描...")
+            self.state = "GLOBAL_SCAN"
+            self.scan_x = 0
+            self.scan_y = 0
+            display_crop = np.zeros((config.VIEW_SIZE, config.VIEW_SIZE, 3), dtype=np.uint8)
+            cv2.putText(
+                display_crop,
+                "Radar Initializing...",
+                (50, 200),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 0, 255),
+                2,
+            )
+            return display_crop
+
+        scanned_display = self._build_global_display(
+            result["x1"], result["y1"], result["x2"], result["y2"], status_text="Global Scan"
+        )
+        self._advance_scan()
+        return scanned_display
+
+    def _build_waiting_display(self):
+        if self.state == "GLOBAL_SCAN":
+            if self.pending_request:
+                return self._build_global_display(
+                    self.pending_request["x1"],
+                    self.pending_request["y1"],
+                    self.pending_request["x2"],
+                    self.pending_request["y2"],
+                    status_text="AI Thinking",
+                )
+            x1, y1, x2, y2 = self._get_search_bounds()
+            return self._build_global_display(x1, y1, x2, y2, status_text="Global Scan")
+
+        return self._build_center_display(self.last_x, self.last_y, (0, 255, 255), (0, 150, 150))
+
+    def update_tracker(self):
+        display_crop = None
+
+        result = self._pop_latest_result()
+        if result is not None and self.pending_request and result["id"] == self.pending_request["id"]:
+            display_crop = self._apply_result(result)
+            self.pending_request = None
+
+        if display_crop is None:
+            display_crop = self._build_waiting_display()
+
+        if self.pending_request is None and not self.stop_event.is_set():
+            now = time.monotonic()
+            if now - self.last_submit_time < self.min_infer_interval:
+                self.metrics_var.set(self.metrics_monitor.get_line())
+                self.root.after(config.AI_REFRESH_RATE, self.update_tracker)
+                return
+
+            screenshot = self.sct.grab(self.minimap_region)
+            minimap_bgr = np.array(screenshot)[:, :, :3]
+            x1, y1, x2, y2 = self._get_search_bounds()
+            submitted = self._submit_request(minimap_bgr, x1, y1, x2, y2)
+            if submitted is None:
+                # 理论上不会触发，作为保底不改变主流程
+                pass
+            else:
+                self.last_submit_time = now
+
         display_rgb = cv2.cvtColor(display_crop, cv2.COLOR_BGR2RGB)
         pil_image = Image.fromarray(display_rgb)
 
-        final_img = Image.new('RGB', (config.VIEW_SIZE, config.VIEW_SIZE), (43, 43, 43))
-        # 将画面居中粘贴
-        final_img.paste(pil_image,
-                        (max(0, half_view - pil_image.width // 2), max(0, half_view - pil_image.height // 2)))
+        half_view = config.VIEW_SIZE // 2
+        final_img = Image.new("RGB", (config.VIEW_SIZE, config.VIEW_SIZE), (43, 43, 43))
+        final_img.paste(
+            pil_image,
+            (max(0, half_view - pil_image.width // 2), max(0, half_view - pil_image.height // 2)),
+        )
 
         self.tk_image = ImageTk.PhotoImage(final_img)
-
         if self.image_on_canvas is None:
             self.image_on_canvas = self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_image)
         else:
             self.canvas.itemconfig(self.image_on_canvas, image=self.tk_image)
 
         self.metrics_var.set(self.metrics_monitor.get_line())
-
-        # --- 使用配置文件中的刷新频率 ---
         self.root.after(config.AI_REFRESH_RATE, self.update_tracker)
 
 

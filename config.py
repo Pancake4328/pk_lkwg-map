@@ -35,9 +35,12 @@ SIFT_RANSAC_THRESHOLD = 8.0           # 允许的空间误差阈值
 # LoFTR AI 深度学习算法专属配置 (main_ai.py)
 # ==========================================
 AI_REFRESH_RATE = 200                 # AI 推理耗时较高，建议 200ms (5fps)
+AI_MIN_INFER_INTERVAL_MS = 400        # 最短推理间隔，防止持续占满 GPU 导致游戏卡顿/崩溃
+AI_MAX_INFER_SIDE = 768               # AI 输入最大边长，越小越省显卡，越大越精确
 AI_CONFIDENCE_THRESHOLD = 0.25        # AI 置信度阈值 (越低越容易妥协)
 AI_MIN_MATCH_COUNT = 6                # 判定成功所需的最低匹配点数
 AI_RANSAC_THRESHOLD = 8.0             # 允许的空间误差阈值
+AI_MAX_LOST_FRAMES = 3                # AI 模式下局部跟踪最多容忍丢失帧数
 # 雷达扫描参数
 AI_SCAN_SIZE = 1600                   # 全局搜索时的区块大小
 AI_SCAN_STEP = 1400                   # 全局搜索的步长
