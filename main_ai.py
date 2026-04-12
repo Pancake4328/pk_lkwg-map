@@ -68,8 +68,9 @@ class AIMapTrackerApp:
 
         self.scan_size = config.AI_SCAN_SIZE
         self.scan_step = config.AI_SCAN_STEP
-        self.scan_x = 0
-        self.scan_y = 0
+        self.global_tiles = []
+        self.global_scan_idx = 0
+        self._build_global_tiles(center_x=self.last_x, center_y=self.last_y)
 
         self.search_radius = config.AI_TRACK_RADIUS
         self.lost_frames = 0
@@ -150,8 +151,9 @@ class AIMapTrackerApp:
 
     def _get_search_bounds(self):
         if self.state == "GLOBAL_SCAN":
-            x1 = self.scan_x
-            y1 = self.scan_y
+            if not self.global_tiles:
+                self._build_global_tiles(center_x=self.last_x, center_y=self.last_y)
+            x1, y1 = self.global_tiles[self.global_scan_idx]
             x2 = min(self.map_width, x1 + self.scan_size)
             y2 = min(self.map_height, y1 + self.scan_size)
             return x1, y1, x2, y2
@@ -163,13 +165,41 @@ class AIMapTrackerApp:
         return x1, y1, x2, y2
 
     def _advance_scan(self):
-        self.scan_x += self.scan_step
-        if self.scan_x >= self.map_width:
-            self.scan_x = 0
-            self.scan_y += self.scan_step
-            if self.scan_y >= self.map_height:
-                self.scan_x = 0
-                self.scan_y = 0
+        if not self.global_tiles:
+            return
+        self.global_scan_idx = (self.global_scan_idx + 1) % len(self.global_tiles)
+
+    def _build_global_tiles(self, center_x, center_y):
+        tiles = []
+        max_x_start = max(0, self.map_width - self.scan_size)
+        max_y_start = max(0, self.map_height - self.scan_size)
+
+        x_positions = list(range(0, max_x_start + 1, self.scan_step))
+        y_positions = list(range(0, max_y_start + 1, self.scan_step))
+
+        if not x_positions or x_positions[-1] != max_x_start:
+            x_positions.append(max_x_start)
+        if not y_positions or y_positions[-1] != max_y_start:
+            y_positions.append(max_y_start)
+
+        for y in y_positions:
+            for x in x_positions:
+                tiles.append((x, y))
+
+        if not tiles:
+            tiles = [(0, 0)]
+
+        def tile_dist(tile):
+            tx, ty = tile
+            cx = tx + min(self.scan_size, self.map_width) / 2.0
+            cy = ty + min(self.scan_size, self.map_height) / 2.0
+            dx = cx - center_x
+            dy = cy - center_y
+            return dx * dx + dy * dy
+
+        tiles.sort(key=tile_dist)
+        self.global_tiles = tiles
+        self.global_scan_idx = 0
 
     def _build_global_display(self, x1, y1, x2, y2, status_text="Global Scan"):
         if x2 <= x1 or y2 <= y1:
@@ -332,8 +362,7 @@ class AIMapTrackerApp:
 
             print("彻底丢失目标，启动全局雷达扫描...")
             self.state = "GLOBAL_SCAN"
-            self.scan_x = 0
-            self.scan_y = 0
+            self._build_global_tiles(center_x=self.last_x, center_y=self.last_y)
             display_crop = np.zeros((config.VIEW_SIZE, config.VIEW_SIZE, 3), dtype=np.uint8)
             cv2.putText(
                 display_crop,
