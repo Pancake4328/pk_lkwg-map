@@ -5,6 +5,7 @@ import tkinter as tk
 from PIL import Image, ImageTk
 import time
 import config  # <--- 导入同目录下的配置文件
+from runtime_metrics import ProcessResourceMonitor
 
 
 class SiftMapTrackerApp:
@@ -75,8 +76,26 @@ class SiftMapTrackerApp:
         self.canvas = tk.Canvas(root, width=config.VIEW_SIZE, height=config.VIEW_SIZE, bg='#2b2b2b')
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.image_on_canvas = None
+        self.metrics_monitor = ProcessResourceMonitor()
+        self.metrics_var = tk.StringVar(value=self.metrics_monitor.get_line())
+        self.metrics_label = tk.Label(
+            root,
+            textvariable=self.metrics_var,
+            anchor="w",
+            bg="#1e1e1e",
+            fg="#d9d9d9",
+            padx=8,
+            pady=4,
+            font=("Consolas", 9),
+        )
+        self.metrics_label.pack(fill=tk.X, side=tk.BOTTOM)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.update_tracker()
+
+    def on_close(self):
+        self.metrics_monitor.close()
+        self.root.destroy()
 
     def update_tracker(self):
         # 1. 截屏
@@ -186,6 +205,8 @@ class SiftMapTrackerApp:
             self.image_on_canvas = self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_image)
         else:
             self.canvas.itemconfig(self.image_on_canvas, image=self.tk_image)
+
+        self.metrics_var.set(self.metrics_monitor.get_line())
 
         # --- 使用配置文件中的刷新频率 ---
         self.root.after(config.SIFT_REFRESH_RATE, self.update_tracker)
